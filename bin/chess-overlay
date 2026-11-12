@@ -1,0 +1,334 @@
+#!/bin/bash
+
+# Chess overlay: Chess.com's own web page in a Chromium app window, floating
+# see-through over a video in a corner of the screen.
+#
+# The Hyprland rules (`chess-overlay install` writes them to
+# ~/.config/hypr/chess-overlay.lua) open every Chess.com app window as the
+# overlay. This script opens it, switches it between the overlay and the full
+# page, and changes the settings in ~/.config/chess-overlay/settings.conf.
+# The bar widget runs it for everything; so can a keybind or a terminal.
+#
+# Nothing here touches the page: no browser extension, no clicks or keys sent
+# to it. Everything is the window's size, position, opacity and pinning.
+#
+#   chess-overlay play                Open Chess.com at full-page size, with its New Game
+#                                     panel beside the board (or bring an open one there)
+#   chess-overlay full                Switch between the overlay and the full page
+#   chess-overlay close               Close the window
+#   chess-overlay opacity <+N|-N|N>   Step the overlay's opacity up/down, or set it, 0.2-1
+#   chess-overlay set board <px>      Board width: 320-760, a multiple of 8
+#   chess-overlay set corner <top-left|top-right|bottom-left|bottom-right>
+#   chess-overlay set gap <px>        Distance from the screen edges, 0-400
+#   chess-overlay status              Settings and window state, as key=value lines
+#   chess-overlay install             Add the window rules to Hyprland's config
+#   chess-overlay uninstall           Remove them
+
+set -euo pipefail
+
+root="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && pwd)"
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+settings="$config/chess-overlay/settings.conf"
+hypr="$config/hypr"
+hypr_main="$hypr/hyprland.lua"
+rules="$hypr/chess-overlay.lua"
+rules_line="dofile(\"$rules\")"
+rules_comment="-- Chess overlay window rules (added by chess-overlay install)."
+
+declare -A defaults=([board]=560 [corner]=bottom-right [gap]=40 [opacity]=0.5)
+
+# Chromium names an app window <browser>-<host>__<path>-<profile>, e.g.
+# chrome-www.chess.com__play_online-Default. Same pattern as the rules.
+chess_class='www\.chess\.com__'
+
+# Chess.com's page at overlay width (measured up to 900px): its top bar and
+# the opponent's row take 106px above the board, your own row 66px below.
+# A window board + 172 tall shows exactly that; one pixel less and Chess.com
+# draws the board 8px smaller. Same sum as the rules.
+rows_height=172
+
+# The full page: from 1000px wide Chess.com puts its sidebar (New Game,
+# moves, resign/draw, chat) beside the board instead of under it, so nothing
+# needs scrolling. Shrinking back to the overlay leaves the page at the top.
+full_width=1200
+full_height=900
+
+setting() {
+  local value=""
+  [[ -f $settings ]] && value=$(sed -n "s/^$1=//p" "$settings" | tail -1)
+  echo "${value:-${defaults[$1]}}"
+}
+
+# The board width actually used: whole-pixel squares, so a multiple of 8,
+# and within the range the slider offers. Rounds an older value like 561.
+board_width() {
+  local board
+  board=$(setting board)
+  [[ $board =~ ^[0-9]+$ ]] || board=${defaults[board]}
+  board=$((board / 8 * 8))
+  ((board < 320)) && board=320
+  ((board > 760)) && board=760
+  echo "$board"
+}
+
+set_setting() {
+  mkdir -p "$(dirname "$settings")"
+  if [[ ! -f $settings ]]; then
+    printf '# Chess overlay settings, written by chess-overlay. %s\n# reads them when Hyprland loads its config.\n' "$rules" >"$settings"
+  fi
+  if grep -q "^$1=" "$settings"; then
+    sed -i "s/^$1=.*/$1=$2/" "$settings"
+  else
+    echo "$1=$2" >>"$settings"
+  fi
+}
+
+installed() {
+  [[ -f $rules && -f $hypr_main ]] && grep -qxF "$rules_line" "$hypr_main"
+}
+
+dispatch() {
+  hyprctl dispatch "$1" >/dev/null
+}
+
+# One line of JSON per open Chess.com window
+chess_windows() {
+  hyprctl clients -j | jq -c --arg class "$chess_class" '.[] | select(.class | test($class))'
+}
+
+is_full() {
+  jq -e '.tags | index("chess-full")' <<<"$1" >/dev/null
+}
+
+set_opacity() {
+  dispatch "hl.dsp.window.set_prop({ window = \"address:$1\", prop = \"opacity\", value = \"$2 override\" })"
+  dispatch "hl.dsp.window.set_prop({ window = \"address:$1\", prop = \"opacity_inactive\", value = \"$2 override\" })"
+}
+
+# x y width height of the monitor a window is on
+monitor_of() {
+  hyprctl monitors -j |
+    jq -r --argjson id "$(jq .monitor <<<"$1")" '.[] | select(.id == $id) | "\(.x) \(.y) \(.width) \(.height)"'
+}
+
+# Put an open window into overlay shape from the settings: the same sums as
+# the rules, but dispatcher coordinates span the whole desktop rather than
+# one monitor, so the monitor's offset is added in.
+place_overlay() {
+  local window=$1 address board gap corner width height mx my mw mh x y
+  address=$(jq -r .address <<<"$window")
+  board=$(board_width)
+  gap=$(setting gap)
+  corner=$(setting corner)
+  width=$board
+  height=$((board + rows_height))
+  read -r mx my mw mh < <(monitor_of "$window")
+
+  if [[ $corner == *left ]]; then x=$((mx + gap)); else x=$((mx + mw - width - gap)); fi
+  if [[ $corner == top* ]]; then y=$((my + gap)); else y=$((my + mh - height - gap)); fi
+
+  dispatch "hl.dsp.window.resize({ window = \"address:$address\", x = $width, y = $height })"
+  dispatch "hl.dsp.window.move({ window = \"address:$address\", x = $x, y = $y })"
+  set_opacity "$address" "$(setting opacity)"
+  if [[ $(jq .pinned <<<"$window") == false ]]; then
+    dispatch "hl.dsp.window.pin({ window = \"address:$address\" })"
+  fi
+  dispatch "hl.dsp.window.tag({ window = \"address:$address\", tag = \"-chess-full\" })"
+}
+
+# Full page: unpinned, solid, big and centered, so Chess.com shows its New
+# Game panel, resign/draw/rematch and chat beside the board.
+place_full() {
+  local window=$1 address mx my mw mh
+  address=$(jq -r .address <<<"$window")
+  read -r mx my mw mh < <(monitor_of "$window")
+
+  if [[ $(jq .pinned <<<"$window") == true ]]; then
+    dispatch "hl.dsp.window.pin({ window = \"address:$address\" })"
+  fi
+  dispatch "hl.dsp.window.resize({ window = \"address:$address\", x = $((mw < full_width ? mw : full_width)), y = $((mh < full_height ? mh : full_height)) })"
+  dispatch "hl.dsp.window.center({ window = \"address:$address\" })"
+  set_opacity "$address" 1
+  dispatch "hl.dsp.window.tag({ window = \"address:$address\", tag = \"+chess-full\" })"
+  dispatch "hl.dsp.focus({ window = \"address:$address\" })"
+}
+
+# Save a setting, reload Hyprland so the rules use it for the next window,
+# and re-place any open overlay (but leave a full-page window alone).
+change_setting() {
+  set_setting "$1" "$2"
+  hyprctl reload >/dev/null
+
+  chess_windows | while read -r window; do
+    is_full "$window" || place_overlay "$window"
+  done
+}
+
+# Detached from this shell, so the command returns right away even when it's
+# what starts the browser (which would otherwise hold the terminal open).
+launch_chess() {
+  omarchy-launch-webapp "$1" >/dev/null 2>&1 </dev/null &
+}
+
+# Hyprland applies the config on reload; this is for the error check.
+reload_and_check() {
+  [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] || return 0
+  hyprctl reload >/dev/null
+  local errors
+  errors=$(hyprctl configerrors | sed '/^[[:space:]]*$/d')
+  if [[ -n $errors ]]; then
+    echo "Hyprland reports config errors:" >&2
+    echo "$errors" >&2
+    return 1
+  fi
+}
+
+install_rules() {
+  if [[ ! -f $hypr_main ]]; then
+    echo "chess-overlay: no $hypr_main. This needs Hyprland's Lua config (Omarchy 4)." >&2
+    exit 1
+  fi
+
+  mkdir -p "$(dirname "$settings")"
+  sed -e "s|@SCRIPT@|$root/bin/chess-overlay|g" -e "s|@SETTINGS@|$settings|g" \
+    "$root/hypr/chess-overlay.lua.in" >"$rules"
+  chmod 644 "$rules"
+  echo "wrote $rules"
+
+  if grep -qxF "$rules_line" "$hypr_main"; then
+    echo "already loaded from $hypr_main"
+  else
+    cp "$hypr_main" "$hypr_main.bak.$(date +%s)"
+    # Appending through the file keeps it a symlink if it is one (dotfiles)
+    printf '\n%s\n%s\n' "$rules_comment" "$rules_line" >>"$hypr_main"
+    echo "added one line to $hypr_main (backup kept next to it)"
+  fi
+
+  # Rules from a hand-made setup would apply as well and fight these
+  local others
+  others=$(grep -lE 'chess[\.]+com__' "$hypr"/*.lua 2>/dev/null | grep -vxF "$rules" || true)
+  if [[ -n $others ]]; then
+    echo >&2
+    echo "WARNING: other Hyprland rules for Chess.com windows in:" >&2
+    sed 's/^/  /' <<<"$others" >&2
+    echo "Remove them, or both sets apply to the window." >&2
+  fi
+
+  reload_and_check
+}
+
+uninstall_rules() {
+  if [[ -f $hypr_main ]] && grep -qxF "$rules_line" "$hypr_main"; then
+    cp "$hypr_main" "$hypr_main.bak.$(date +%s)"
+    local kept
+    kept=$(grep -vxF -e "$rules_line" -e "$rules_comment" "$hypr_main" || true)
+    # Written through, not replaced, for the same symlink reason as install
+    printf '%s\n' "$kept" >"$hypr_main"
+    echo "removed the line from $hypr_main (backup kept next to it)"
+  fi
+  if [[ -f $rules ]]; then
+    rm -f "$rules"
+    echo "removed $rules"
+  fi
+  reload_and_check
+  echo "Settings kept in $settings"
+}
+
+case ${1:-} in
+play)
+  if ! installed; then
+    echo "chess-overlay: the window rules aren't installed yet; run: chess-overlay install" >&2
+    exit 1
+  fi
+  window=$(chess_windows | head -1)
+  if [[ -z $window ]]; then
+    launch_chess "https://www.chess.com/play/online"
+    # The rules open it as the overlay; wait for it, then make it the full page
+    for _ in $(seq 75); do
+      window=$(chess_windows | head -1)
+      [[ -n $window ]] && break
+      sleep 0.2
+    done
+    if [[ -z $window ]]; then
+      echo "chess-overlay: no Chess.com window appeared within 15 seconds" >&2
+      exit 1
+    fi
+  fi
+  if is_full "$window"; then
+    dispatch "hl.dsp.focus({ window = \"address:$(jq -r .address <<<"$window")\" })"
+  else
+    place_full "$window"
+  fi
+  ;;
+full)
+  chess_windows | while read -r window; do
+    if is_full "$window"; then place_overlay "$window"; else place_full "$window"; fi
+  done
+  ;;
+close)
+  chess_windows | jq -r .address | while read -r address; do
+    dispatch "hl.dsp.window.close({ window = \"address:$address\" })"
+  done
+  ;;
+opacity)
+  # +N/-N steps from the saved value, a bare number replaces it. Kept between
+  # 0.2 (barely there) and 1 (solid); awk because bash only does whole numbers.
+  change=${2:?opacity needs +N, -N or N}
+  if [[ ! $change =~ ^[+-]?[0-9]*\.?[0-9]+$ ]]; then
+    echo "opacity needs +N, -N or N, e.g. +0.05 or 0.6" >&2
+    exit 1
+  fi
+  next=$(awk -v current="$(setting opacity)" -v change="$change" 'BEGIN {
+    value = (change ~ /^[+-]/) ? current + change : change
+    if (value < 0.2) value = 0.2
+    if (value > 1) value = 1
+    printf "%.2f", value
+  }')
+  change_setting opacity "$next"
+  if command -v omarchy-osd >/dev/null; then
+    omarchy-osd -m "Chess opacity" -p "$(awk -v value="$next" 'BEGIN { printf "%d", value * 100 + 0.5 }')"
+  fi
+  ;;
+set)
+  key=${2:-}
+  value=${3:-}
+  case $key in
+  board)
+    if ! [[ $value =~ ^[0-9]+$ ]] || ((value < 320 || value > 760 || value % 8 != 0)); then
+      echo "board must be a multiple of 8 from 320 to 760 (Chess.com draws whole-pixel squares)" >&2
+      exit 1
+    fi
+    ;;
+  gap)
+    [[ $value =~ ^[0-9]+$ ]] && ((value <= 400)) || { echo "gap must be 0-400" >&2; exit 1; }
+    ;;
+  corner)
+    [[ $value =~ ^(top|bottom)-(left|right)$ ]] || { echo "corner must be top-left, top-right, bottom-left or bottom-right" >&2; exit 1; }
+    ;;
+  *)
+    echo "chess-overlay set needs board, corner or gap" >&2
+    exit 1
+    ;;
+  esac
+  change_setting "$key" "$value"
+  ;;
+status)
+  # key=value lines for the bar widget
+  echo "board=$(board_width)"
+  for key in corner gap opacity; do echo "$key=$(setting "$key")"; done
+  echo "installed=$(installed && echo true || echo false)"
+  windows=$(chess_windows)
+  echo "open=$([[ -n $windows ]] && echo true || echo false)"
+  echo "full=$([[ -n $windows ]] && is_full "$(head -1 <<<"$windows")" && echo true || echo false)"
+  ;;
+install)
+  install_rules
+  ;;
+uninstall)
+  uninstall_rules
+  ;;
+*)
+  echo "Usage: chess-overlay play | full | close | opacity <+N|-N|N> | set <board|corner|gap> <value> | status | install | uninstall" >&2
+  exit 1
+  ;;
+esac
