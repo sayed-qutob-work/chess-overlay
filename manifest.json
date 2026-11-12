@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.sayed-qutob-work.chess-overlay",
+  "name": "Chess overlay",
+  "version": "0.1.0",
+  "author": "Sayed Qutob",
+  "license": "MIT",
+  "description": "Play Chess.com in a see-through board floating over your video. Start a game on the full page, then shrink it into a corner and set its size, corner and opacity.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Chess overlay",
+    "description": "Start a Chess.com game on the full page, then float the board see-through over your video in a corner.",
+    "category": "Media",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
